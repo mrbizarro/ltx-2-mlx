@@ -12,6 +12,8 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.nn as nn
 
+_mx_eval = getattr(mx, "eval")  # noqa: B009
+
 
 class FeedForward(nn.Module):
     """Feed-forward network with GELU (tanh approx) activation.
@@ -36,5 +38,13 @@ class FeedForward(nn.Module):
         self.proj_in = nn.Linear(dim, inner_dim, bias=bias)
         self.proj_out = nn.Linear(inner_dim, dim_out, bias=bias)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, *, chunk_tokens: int = 0) -> mx.array:
+        if chunk_tokens > 0 and x.ndim == 3 and x.shape[1] > chunk_tokens:
+            n = x.shape[1]
+            chunks: list[mx.array] = []
+            for start in range(0, n, chunk_tokens):
+                c = self.proj_out(nn.gelu_approx(self.proj_in(x[:, start : start + chunk_tokens, :])))
+                _mx_eval(c)
+                chunks.append(c)
+            return mx.concatenate(chunks, axis=1)
         return self.proj_out(nn.gelu_approx(self.proj_in(x)))

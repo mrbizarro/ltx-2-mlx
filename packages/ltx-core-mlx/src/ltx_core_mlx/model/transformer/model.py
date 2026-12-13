@@ -27,7 +27,7 @@ import mlx.nn as nn
 from ltx_core_mlx.guidance.perturbations import BatchedPerturbationConfig
 from ltx_core_mlx.model.transformer.adaln import AdaLayerNormSingle
 from ltx_core_mlx.model.transformer.timestep_embedding import get_timestep_embedding
-from ltx_core_mlx.model.transformer.transformer import BasicAVTransformerBlock
+from ltx_core_mlx.model.transformer.transformer import BasicAVTransformerBlock, _modulate_binary
 
 # LTX2_DIT_EVAL_EVERY: insert mx.eval every N blocks to keep each Metal
 # command buffer below the macOS GPU watchdog (~10 s deadline).
@@ -425,6 +425,43 @@ class LTXModel(nn.Module):
         params, embedded = adaln_module(flat)
         return params.reshape(B, N, -1), embedded.reshape(B, N, -1)
 
+    def _compute_adaln_for_timesteps(
+        self,
+        per_token_timesteps: mx.array,
+        adaln_main: AdaLayerNormSingle,
+        adaln_av_ca: AdaLayerNormSingle,
+    ) -> tuple:
+        """Compute main + AV cross-attn AdaLN for per-token timesteps.
+
+        Conditioning masks (I2V, A2V, Extend, Retake, Keyframes) almost always
+        produce at most 2 distinct timestep values across all tokens (e.g. 0.0
+        for pinned tokens and sigma for generated tokens). Evaluating the AdaLN
+        MLPs only on those unique values avoids materializing multi-gigabyte
+        ``(B, N, 9*dim)`` and ``(B, N, 4*dim)`` duplicate tensors.
+        """
+        if not self.gradient_checkpointing and per_token_timesteps.ndim == 2 and per_token_timesteps.shape[1] > 2:
+            t0 = per_token_timesteps[:, 0]
+            if bool(mx.all(per_token_timesteps == t0[:, None]).item()):
+                t_emb_s = self._embed_timestep_scalar(t0)
+                p_main, emb_ts = adaln_main(t_emb_s)
+                p_av, _ = adaln_av_ca(t_emb_s)
+                return p_main, emb_ts, p_av
+
+            t_min = mx.min(per_token_timesteps)
+            t_max = mx.max(per_token_timesteps)
+            if bool(mx.all((per_token_timesteps == t_min) | (per_token_timesteps == t_max)).item()):
+                u_ts = mx.stack([t_min, t_max])[None, :]  # (1, 2)
+                u_emb = self._embed_timestep_per_token(u_ts)
+                p_main, emb_ts = self._adaln_per_token(adaln_main, u_emb)
+                p_av, _ = self._adaln_per_token(adaln_av_ca, u_emb)
+                mask = (per_token_timesteps == t_max)[:, :, None]  # (B, N, 1) bool
+                return (p_main, mask), (emb_ts, mask), (p_av, mask)
+
+        t_emb = self._embed_timestep_per_token(per_token_timesteps)
+        p_main, emb_ts = self._adaln_per_token(adaln_main, t_emb)
+        p_av, _ = self._adaln_per_token(adaln_av_ca, t_emb)
+        return p_main, emb_ts, p_av
+
     def compute_gate_signal(
         self,
         video_latent: mx.array,
@@ -482,6 +519,7 @@ class LTXModel(nn.Module):
         tap: callable | None = None,
         block_stack_override: callable | None = None,
         block_provider: callable | None = None,
+        chunk_tokens: int = 0,
     ) -> tuple[mx.array, mx.array]:
         """Forward pass.
 
@@ -557,9 +595,9 @@ class LTXModel(nn.Module):
         # don't correspond to individual latent tokens, so per-token
         # modulation would cause a shape mismatch in cross-attention.
         if video_timesteps is not None:
-            vt_emb = self._embed_timestep_per_token(video_timesteps)
-            video_adaln_emb, video_embedded_ts = self._adaln_per_token(self.adaln_single, vt_emb)
-            av_ca_video_emb, _ = self._adaln_per_token(self.av_ca_video_scale_shift_adaln_single, vt_emb)
+            video_adaln_emb, video_embedded_ts, av_ca_video_emb = self._compute_adaln_for_timesteps(
+                video_timesteps, self.adaln_single, self.av_ca_video_scale_shift_adaln_single
+            )
         else:
             video_adaln_emb, video_embedded_ts = self.adaln_single(t_emb)
             av_ca_video_emb, _ = self.av_ca_video_scale_shift_adaln_single(t_emb)
@@ -575,9 +613,9 @@ class LTXModel(nn.Module):
 
         # Audio AdaLN: per-token or scalar
         if audio_timesteps is not None:
-            at_emb = self._embed_timestep_per_token(audio_timesteps)
-            audio_adaln_emb, audio_embedded_ts = self._adaln_per_token(self.audio_adaln_single, at_emb)
-            av_ca_audio_emb, _ = self._adaln_per_token(self.av_ca_audio_scale_shift_adaln_single, at_emb)
+            audio_adaln_emb, audio_embedded_ts, av_ca_audio_emb = self._compute_adaln_for_timesteps(
+                audio_timesteps, self.audio_adaln_single, self.av_ca_audio_scale_shift_adaln_single
+            )
         else:
             audio_adaln_emb, audio_embedded_ts = self.audio_adaln_single(t_emb)
             av_ca_audio_emb, _ = self.av_ca_audio_scale_shift_adaln_single(t_emb)
@@ -588,21 +626,33 @@ class LTXModel(nn.Module):
         if self.config.use_prompt_adaln_single:
             audio_prompt_emb, _ = self.audio_prompt_adaln_single(t_emb)
 
-        # RoPE frequencies (per-head, using reference log-spaced grid)
+        # RoPE frequencies (per-head, using reference log-spaced grid).
+        # Cast cos/sin to bfloat16 once here (identical to apply_rope_*'s
+        # per-block .astype(x.dtype) cast) so we don't keep fp32 tables alive
+        # across all 48 blocks or repeat the cast 96 times per step.
+        def _cast_rope(rf):
+            if rf is None:
+                return None
+            return (rf[0].astype(video_latent.dtype), rf[1].astype(video_latent.dtype), rf[2])
+
         video_rope_freqs = None
         audio_rope_freqs = None
         if video_positions is not None:
-            video_rope_freqs = self._compute_rope_freqs(
-                video_positions,
-                self.config.video_num_heads,
-                self.config.video_head_dim,
+            video_rope_freqs = _cast_rope(
+                self._compute_rope_freqs(
+                    video_positions,
+                    self.config.video_num_heads,
+                    self.config.video_head_dim,
+                )
             )
         if audio_positions is not None:
-            audio_rope_freqs = self._compute_rope_freqs(
-                audio_positions,
-                self.config.audio_num_heads,
-                self.config.audio_head_dim,
-                max_pos_override=list(self.config.audio_positional_embedding_max_pos),
+            audio_rope_freqs = _cast_rope(
+                self._compute_rope_freqs(
+                    audio_positions,
+                    self.config.audio_num_heads,
+                    self.config.audio_head_dim,
+                    max_pos_override=list(self.config.audio_positional_embedding_max_pos),
+                )
             )
 
         # Cross-modal RoPE: 1D temporal positions, av_cross inner dim.
@@ -615,19 +665,46 @@ class LTXModel(nn.Module):
             self.config.audio_positional_embedding_max_pos[0],
         )
         if video_positions is not None:
-            video_cross_rope_freqs = self._compute_rope_freqs(
-                video_positions[:, :, 0:1],  # temporal dimension only
-                self.config.av_cross_num_heads,
-                self.config.av_cross_head_dim,
-                max_pos_override=[cross_pe_max_pos],
+            video_cross_rope_freqs = _cast_rope(
+                self._compute_rope_freqs(
+                    video_positions[:, :, 0:1],  # temporal dimension only
+                    self.config.av_cross_num_heads,
+                    self.config.av_cross_head_dim,
+                    max_pos_override=[cross_pe_max_pos],
+                )
             )
         if audio_positions is not None:
-            audio_cross_rope_freqs = self._compute_rope_freqs(
-                audio_positions[:, :, 0:1],  # temporal dimension only
-                self.config.av_cross_num_heads,
-                self.config.av_cross_head_dim,
-                max_pos_override=[cross_pe_max_pos],
+            audio_cross_rope_freqs = _cast_rope(
+                self._compute_rope_freqs(
+                    audio_positions[:, :, 0:1],  # temporal dimension only
+                    self.config.av_cross_num_heads,
+                    self.config.av_cross_head_dim,
+                    max_pos_override=[cross_pe_max_pos],
+                )
             )
+
+        if block_provider is not None and not self.gradient_checkpointing:
+            # Materialize prelude outputs before block 0 so fp32 RoPE and
+            # timestep-embedding temporaries are freed before the block stack.
+            prelude: list[mx.array] = [video_hidden, audio_hidden, av_ca_a2v_gate_emb, av_ca_v2a_gate_emb]
+            for item in (
+                video_adaln_emb,
+                video_embedded_ts,
+                av_ca_video_emb,
+                audio_adaln_emb,
+                audio_embedded_ts,
+                av_ca_audio_emb,
+                video_prompt_emb,
+                audio_prompt_emb,
+            ):
+                if isinstance(item, tuple):
+                    prelude.extend(item)
+                elif item is not None:
+                    prelude.append(item)
+            for rf in (video_rope_freqs, audio_rope_freqs, video_cross_rope_freqs, audio_cross_rope_freqs):
+                if rf is not None:
+                    prelude.extend((rf[0], rf[1]))
+            _mx_eval(*prelude)
 
         # --- Block stack (optionally overridden) ---
         block_input_v = video_hidden
@@ -680,7 +757,7 @@ class LTXModel(nn.Module):
                     )
                     continue
 
-                video_hidden, audio_hidden = block(
+                block_kwargs = dict(
                     video_hidden=video_hidden,
                     audio_hidden=audio_hidden,
                     video_adaln_params=video_adaln_emb,
@@ -703,6 +780,9 @@ class LTXModel(nn.Module):
                     perturbations=perturbations,
                     block_idx=block_idx,
                 )
+                if chunk_tokens > 0:
+                    block_kwargs["chunk_tokens"] = chunk_tokens
+                video_hidden, audio_hidden = block(**block_kwargs)
                 if block_provider is not None:
                     # Streaming: force MLX graph materialization between
                     # blocks so the previous block's weights become
@@ -727,7 +807,7 @@ class LTXModel(nn.Module):
     def _output_block(
         self,
         x: mx.array,
-        embedded_timestep: mx.array,
+        embedded_timestep,
         scale_shift_table: mx.array,
         proj: nn.Linear,
     ) -> mx.array:
@@ -737,6 +817,19 @@ class LTXModel(nn.Module):
         The table (2, dim) provides learnable base values; the embedded_timestep
         provides per-sample (or per-token) conditioning.
         """
+        if isinstance(embedded_timestep, tuple):
+            emb_2, mask = embedded_timestep
+            scale_shift_values = scale_shift_table[None, None, :, :] + emb_2[:, :, None, :]
+            x = mx.fast.layer_norm(x, weight=None, bias=None, eps=self.config.norm_eps)
+            x = _modulate_binary(
+                x,
+                mask,
+                scale_shift_values[:, 0:1, 0, :],
+                scale_shift_values[:, 0:1, 1, :],
+                scale_shift_values[:, 1:2, 0, :],
+                scale_shift_values[:, 1:2, 1, :],
+            )
+            return proj(x)
         # embedded_timestep: (B, dim) for scalar or (B, N, dim) for per-token
         if embedded_timestep.ndim == 2:
             embedded_timestep = embedded_timestep[:, None, :]  # (B, 1, dim)

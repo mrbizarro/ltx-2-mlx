@@ -16,6 +16,8 @@ import mlx.nn as nn
 
 from ltx_core_mlx.model.transformer.rope import apply_rope_interleaved, apply_rope_split
 
+_mx_eval = getattr(mx, "eval")  # noqa: B009
+
 
 class Attention(nn.Module):
     """Multi-head attention with optional RoPE and per-head gating.
@@ -82,6 +84,7 @@ class Attention(nn.Module):
         rope_freqs_k: mx.array | None = None,
         attention_mask: mx.array | None = None,
         perturbation_mask: mx.array | None = None,
+        q_chunk_tokens: int = 0,
     ) -> mx.array:
         """Forward pass.
 
@@ -91,12 +94,28 @@ class Attention(nn.Module):
             rope_freqs: RoPE frequencies for Q (and K if rope_freqs_k is None).
             rope_freqs_k: Separate RoPE frequencies for K (cross-attention).
             attention_mask: Optional mask broadcastable to (B, 1, Nq, Nk).
+            perturbation_mask: Optional STG perturbation mask.
+            q_chunk_tokens: When > 0 and ``N > q_chunk_tokens``, chunk query
+                projections, RoPE, fused SDPA, gating, and output projection
+                along the query sequence axis to bound short-lived working
+                memory without leaving the fused Flash Attention kernel.
 
         Returns:
             Output of shape (B, N, out_dim).
         """
         B, N, _ = x.shape
         kv_input = encoder_hidden_states if encoder_hidden_states is not None else x
+
+        if q_chunk_tokens > 0 and N > q_chunk_tokens:
+            return self._call_chunked_q(
+                x,
+                kv_input=kv_input,
+                rope_freqs=rope_freqs,
+                rope_freqs_k=rope_freqs_k,
+                attention_mask=attention_mask,
+                perturbation_mask=perturbation_mask,
+                q_chunk_tokens=q_chunk_tokens,
+            )
 
         q = self.to_q(x)
         k = self.to_k(kv_input)
@@ -141,3 +160,71 @@ class Attention(nn.Module):
         # Reshape back: (B, num_heads, N, head_dim) -> (B, N, inner_dim)
         out = out.transpose(0, 2, 1, 3).reshape(B, -1, self.num_heads * self.head_dim)
         return self.to_out(out)
+
+    def _call_chunked_q(
+        self,
+        x: mx.array,
+        *,
+        kv_input: mx.array,
+        rope_freqs: mx.array | None,
+        rope_freqs_k: mx.array | None,
+        attention_mask: mx.array | None,
+        perturbation_mask: mx.array | None,
+        q_chunk_tokens: int,
+    ) -> mx.array:
+        """Exact query-chunked attention keeping fused scaled_dot_product_attention."""
+        B, N, _ = x.shape
+
+        # Compute K and V once and materialize so projection/norm/RoPE temporaries are freed.
+        k = self.k_norm(self.to_k(kv_input))
+        k = k.reshape(B, -1, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+
+        _apply = None
+        cos_f = sin_f = None
+        if self.use_rope and rope_freqs is not None:
+            cos_f, sin_f, rtype = rope_freqs
+            _apply = apply_rope_split if rtype == "split" else apply_rope_interleaved
+            if rope_freqs_k is not None:
+                cos_fk, sin_fk, _ = rope_freqs_k
+            else:
+                cos_fk, sin_fk = cos_f, sin_f
+            k = _apply(k, cos_fk, sin_fk)
+
+        v = self.to_v(kv_input)
+        v = v.reshape(B, -1, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+        _mx_eval(k, v)
+
+        slice_mask_q = (
+            attention_mask is not None
+            and isinstance(attention_mask, mx.array)
+            and attention_mask.ndim >= 2
+            and attention_mask.shape[-2] == N
+        )
+
+        outs: list[mx.array] = []
+        for start in range(0, N, q_chunk_tokens):
+            end = min(N, start + q_chunk_tokens)
+            x_c = x[:, start:end, :]
+            q_c = self.q_norm(self.to_q(x_c))
+            q_c = q_c.reshape(B, -1, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            if _apply is not None and cos_f is not None and sin_f is not None:
+                q_c = _apply(q_c, cos_f[:, :, start:end, :], sin_f[:, :, start:end, :])
+
+            mask_c = attention_mask[..., start:end, :] if slice_mask_q else attention_mask
+            out_c = mx.fast.scaled_dot_product_attention(q_c, k, v, scale=self.scale, mask=mask_c)
+
+            if perturbation_mask is not None:
+                v_c = v[:, :, start:end, :] if v.shape[2] == N else v
+                out_c = out_c * perturbation_mask + v_c * (1.0 - perturbation_mask)
+
+            if self.to_gate_logits is not None:
+                gate_c = 2.0 * mx.sigmoid(self.to_gate_logits(x_c))
+                out_c = out_c * gate_c.transpose(0, 2, 1)[:, :, :, None]
+
+            out_c = out_c.transpose(0, 2, 1, 3).reshape(B, -1, self.num_heads * self.head_dim)
+            out_c = self.to_out(out_c)
+            _mx_eval(out_c)
+            outs.append(out_c)
+
+        del k, v
+        return mx.concatenate(outs, axis=1)

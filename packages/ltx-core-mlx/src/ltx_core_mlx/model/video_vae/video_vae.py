@@ -288,6 +288,166 @@ class VideoDecoder(nn.Module):
         # BFHWC -> BCFHW, restored to caller's dtype.
         return x.transpose(0, 4, 1, 2, 3).astype(output_dtype)
 
+    def _can_exact_stream_decode(self) -> bool:
+        """True when up_blocks matches the standard non-causal LTX decoder layout."""
+        if self._causal or len(self.up_blocks) != 9:
+            return False
+        if self._upsample_config != [(2, 2), (2, 2), (1, 2), (2, 1)]:
+            return False
+        for idx in (3, 5, 7):
+            c = getattr(self.up_blocks[idx], "conv", None)
+            if c is None or c.causal or c.kernel_size[0] != 3 or c.stride[0] != 1:
+                return False
+        for idx in (4, 6, 8):
+            rbs = getattr(self.up_blocks[idx], "res_blocks", None)
+            if not rbs:
+                return False
+            for rb in rbs:
+                for c in (rb.conv1, rb.conv2):
+                    if c.causal or c.kernel_size[0] != 3 or c.stride[0] != 1:
+                        return False
+        return (
+            not self.conv_out.causal
+            and self.conv_out.kernel_size[0] == 3
+            and self.conv_out.stride[0] == 1
+        )
+
+    def stream_decode_exact(
+        self,
+        latent: mx.array,
+        chunk_frames: int = 48,
+    ) -> Iterator[mx.array]:
+        """Exact halo-shrinking temporal streaming decode.
+
+        Runs the compact prefix (conv_in -> up_blocks[0..2]) once, then streams
+        up_blocks[3..8] -> conv_out -> unpatchify in output chunks of
+        ``chunk_frames`` pixel frames. Each chunk carries the exact temporal
+        receptive-field halo and shrinks by 1 at interior boundaries on every
+        3x3x3 conv (replicate-padding only at true clip boundaries 0 and T-1),
+        producing pixel-identical frames to full-volume ``decode()`` with
+        constant O(chunk_frames) peak memory and zero blending seams.
+        """
+        output_dtype = latent.dtype
+        flat_params = mlx.utils.tree_flatten(self.parameters())
+        weights_dtype = flat_params[0][1].dtype if flat_params else output_dtype
+        if latent.dtype != weights_dtype:
+            latent = latent.astype(weights_dtype)
+
+        # Prefix: compact temporal resolution (T2 = 2*F_lat - 1, ~120 MiB at 768x448x361f).
+        x = latent.transpose(0, 2, 3, 4, 1)
+        x = self.denormalize_latent(x)
+        x = self.conv_in(x)
+        mx.eval(x)
+        x = self.up_blocks[0](x)
+        mx.eval(x)
+        x = pixel_shuffle_3d(self.up_blocks[1](x), spatial_factor=2, temporal_factor=2)[:, 1:, :, :, :]
+        mx.eval(x)
+        x2 = self.up_blocks[2](x)
+        del x
+        mx.eval(x2)
+        aggressive_cleanup()
+
+        T2 = int(x2.shape[1])
+        T4 = 2 * T2 - 1
+        T_out = 2 * T4 - 1
+
+        def _spatial_pad(c: Conv3dBlock, arr: mx.array) -> mx.array:
+            sp_h, sp_w = c.spatial_padding
+            if sp_h > 0 or sp_w > 0:
+                if c.spatial_padding_mode == "reflect":
+                    if sp_h > 0:
+                        arr = mx.concatenate([arr[:, :, 1 : 1 + sp_h, :, :], arr, arr[:, :, -(1 + sp_h) : -1, :, :]], axis=2)
+                    if sp_w > 0:
+                        arr = mx.concatenate([arr[:, :, :, 1 : 1 + sp_w, :], arr, arr[:, :, :, -(1 + sp_w) : -1, :]], axis=3)
+                else:
+                    arr = mx.pad(arr, [(0, 0), (0, 0), (sp_h, sp_h), (sp_w, sp_w), (0, 0)])
+            return arr
+
+        def _conv_win(c: Conv3dBlock, arr: mx.array, lo: int, hi: int, t_full: int) -> tuple[mx.array, int, int]:
+            parts: list[mx.array] = []
+            if lo == 0:
+                parts.append(arr[:, :1, :, :, :])
+                new_lo = 0
+            else:
+                new_lo = lo + 1
+            parts.append(arr)
+            if hi == t_full:
+                parts.append(arr[:, -1:, :, :, :])
+                new_hi = t_full
+            else:
+                new_hi = hi - 1
+            if len(parts) > 1:
+                arr = mx.concatenate(parts, axis=1)
+            arr = _spatial_pad(c, arr)
+            return c.conv(arr), new_lo, new_hi
+
+        def _res_stage_win(stage: ResBlockStage, arr: mx.array, lo: int, hi: int, t_full: int) -> tuple[mx.array, int, int]:
+            for rb in stage.res_blocks:
+                h1, lo1, hi1 = _conv_win(rb.conv1, nn.silu(pixel_norm(arr)), lo, hi, t_full)
+                h2, lo2, hi2 = _conv_win(rb.conv2, nn.silu(pixel_norm(h1)), lo1, hi1, t_full)
+                arr = h2 + arr[:, lo2 - lo : hi2 - lo, :, :, :]
+                lo, hi = lo2, hi2
+                mx.eval(arr)
+            return arr, lo, hi
+
+        def _upsample_t2_win(
+            up_block: DepthToSpaceUpsample, sf: int, arr: mx.array, lo: int, hi: int, t_in: int
+        ) -> tuple[mx.array, int, int]:
+            y, lo1, hi1 = _conv_win(up_block.conv, arr, lo, hi, t_in)
+            y = pixel_shuffle_3d(y, spatial_factor=sf, temporal_factor=2)
+            if lo1 == 0:
+                y = y[:, 1:, :, :, :]
+                return y, 0, 2 * hi1 - 1
+            return y, 2 * lo1 - 1, 2 * hi1 - 1
+
+        r_u4 = 2 * len(self.up_blocks[4].res_blocks)
+        r_u6 = 2 * len(self.up_blocks[6].res_blocks)
+        r_u8 = 2 * len(self.up_blocks[8].res_blocks)
+        r_after_u5 = r_u6 + 1 + r_u8 + 1
+        r_u4_u5 = r_u4 + 1
+
+        step = max(8, int(chunk_frames))
+        for s in range(0, T_out, step):
+            e = min(T_out, s + step)
+            a5, b5 = max(0, s - r_after_u5), min(T_out, e + r_after_u5)
+            k5_lo = (a5 + 1) // 2
+            k5_hi = min(T4, b5 // 2 + 1)
+            a4, b4 = max(0, k5_lo - r_u4_u5), min(T4, k5_hi + r_u4_u5)
+            k3_lo = (a4 + 1) // 2
+            k3_hi = min(T2, b4 // 2 + 1)
+            lo2, hi2 = max(0, k3_lo - 1), min(T2, k3_hi + 1)
+
+            h = x2[:, lo2:hi2, :, :, :]
+            h, lo, hi = _upsample_t2_win(self.up_blocks[3], 2, h, lo2, hi2, T2)
+            h = h[:, a4 - lo : b4 - lo, :, :, :]
+            lo, hi = a4, b4
+            mx.eval(h)
+
+            h, lo, hi = _res_stage_win(self.up_blocks[4], h, lo, hi, T4)
+            h, lo, hi = _upsample_t2_win(self.up_blocks[5], 1, h, lo, hi, T4)
+            h = h[:, a5 - lo : b5 - lo, :, :, :]
+            lo, hi = a5, b5
+            mx.eval(h)
+
+            h, lo, hi = _res_stage_win(self.up_blocks[6], h, lo, hi, T_out)
+            h, lo, hi = _conv_win(self.up_blocks[7].conv, h, lo, hi, T_out)
+            h = pixel_shuffle_3d(h, spatial_factor=2, temporal_factor=1)
+            mx.eval(h)
+
+            h, lo, hi = _res_stage_win(self.up_blocks[8], h, lo, hi, T_out)
+            h, lo, hi = _conv_win(self.conv_out, nn.silu(pixel_norm(h)), lo, hi, T_out)
+            h = h[:, s - lo : e - lo, :, :, :]
+            h = unpatchify_spatial(h, patch_size=4)
+            chunk = h.transpose(0, 4, 1, 2, 3).astype(output_dtype)
+            del h
+            mx.eval(chunk)
+            yield chunk
+            del chunk
+            aggressive_cleanup()
+
+        del x2
+        aggressive_cleanup()
+
     def tiled_decode(
         self,
         latent: mx.array,
@@ -491,7 +651,35 @@ class VideoDecoder(nn.Module):
 
         frames_written = 0
         pipe_broken = False
-        for chunk in self.tiled_decode(latent, tiling):  # (B, 3, T, H, W)
+        t_out_total = int(latent.shape[2]) * 8 - 7
+        area = int(H_lat) * int(W_lat)
+        raw_chunk = (os.environ.get("LTX_VAE_EXACT_CHUNK_FRAMES") or "").strip()
+        if raw_chunk:
+            try:
+                exact_chunk_frames = max(8, int(raw_chunk))
+            except ValueError:
+                exact_chunk_frames = 48 if area <= 400 else (32 if area <= 700 else 24)
+        else:
+            exact_chunk_frames = 48 if area <= 400 else (32 if area <= 700 else 24)
+        exact_env = (os.environ.get("LTX_VAE_EXACT_STREAM") or "").strip().lower()
+        low_ram_env = (os.environ.get("LTX_LOW_RAM_STREAM") or "").strip().lower() in ("1", "true", "yes", "on")
+        use_exact_stream = (
+            self._can_exact_stream_decode()
+            and int(latent.shape[2]) > 2
+            and t_out_total > exact_chunk_frames
+            and (tiling is None or tiling.spatial_config is None)
+            and (
+                exact_env in ("1", "true", "yes", "on")
+                or (exact_env not in ("0", "false", "no", "off") and (low_ram_env or tiling is not None))
+            )
+        )
+        if use_exact_stream:
+            logger.info("vae-decode exact-stream: chunk_frames=%d total_frames=%d", exact_chunk_frames, t_out_total)
+            chunk_iter = self.stream_decode_exact(latent, chunk_frames=exact_chunk_frames)
+        else:
+            chunk_iter = self.tiled_decode(latent, tiling)
+
+        for chunk in chunk_iter:  # (B, 3, T, H, W)
             if pipe_broken:
                 break
             num_frames = chunk.shape[2]

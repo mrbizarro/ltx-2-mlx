@@ -33,6 +33,7 @@ hundred MB) + mmap metadata (~50 MB) ≈ ~1 GB.
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -41,6 +42,23 @@ import mlx.core as mx
 import mlx.nn as nn
 
 __all__ = ["BlockLoraSource", "BlockStreamer", "StreamingLTXModel"]
+
+# Default token chunk size for long/large streamed DiT forwards. When video
+# token count Nv exceeds this threshold, StreamingLTXModel runs each block
+# with sub-layer mx.eval boundaries, token-chunked FeedForward, and Q-chunked
+# fused Attention so short-lived activation memory stays bounded on 16-24 GB
+# Macs. Set LTX_DIT_CHUNK_TOKENS=0 to disable.
+_DEFAULT_DIT_CHUNK_TOKENS = 2048
+
+
+def _resolve_dit_chunk_tokens() -> int:
+    raw = (os.environ.get("LTX_DIT_CHUNK_TOKENS") or "").strip()
+    if not raw:
+        return _DEFAULT_DIT_CHUNK_TOKENS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_DIT_CHUNK_TOKENS
 
 
 class BlockLoraSource:
@@ -369,14 +387,23 @@ class StreamingLTXModel(nn.Module):
             lora_sources = object.__getattribute__(self, "_lora_sources")
             prev_idx: list[int | None] = [None]
 
+            video_latent = kwargs.get("video_latent") if "video_latent" in kwargs else (args[0] if args else None)
+            nv = int(video_latent.shape[1]) if (video_latent is not None and video_latent.ndim >= 2) else 0
+            chunk_tokens = kwargs.get("chunk_tokens")
+            if chunk_tokens is None:
+                chunk_tokens = _resolve_dit_chunk_tokens()
+            use_chunked = chunk_tokens > 0 and nv > chunk_tokens
+            if use_chunked:
+                kwargs["chunk_tokens"] = chunk_tokens
+
             # mx.compile can only trace functions that take pytrees of
             # arrays / constants. ``perturbations`` (a custom dataclass)
-            # passed through the model's __call__ to each block breaks
-            # tracing. Fall back to the eager block when guidance
-            # perturbations are active. This loses the compile speedup
-            # but the eager block's per-step latency is dominated by
-            # attention compute, so the regression is small (~5-10%).
-            use_compiled = kwargs.get("perturbations") is None
+            # breaks tracing, and chunked sub-layer execution inserts
+            # mx.eval barriers inside each block (which cannot run inside
+            # a compiled whole-block graph). Fall back to the eager shared
+            # block in both cases (elementwise AdaLN/RoPE kernels remain
+            # individually @mx.compile'd).
+            use_compiled = kwargs.get("perturbations") is None and not use_chunked
 
             def provider(idx: int) -> nn.Module:
                 streamer.bind(
