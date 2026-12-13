@@ -626,33 +626,21 @@ class LTXModel(nn.Module):
         if self.config.use_prompt_adaln_single:
             audio_prompt_emb, _ = self.audio_prompt_adaln_single(t_emb)
 
-        # RoPE frequencies (per-head, using reference log-spaced grid).
-        # Cast cos/sin to bfloat16 once here (identical to apply_rope_*'s
-        # per-block .astype(x.dtype) cast) so we don't keep fp32 tables alive
-        # across all 48 blocks or repeat the cast 96 times per step.
-        def _cast_rope(rf):
-            if rf is None:
-                return None
-            return (rf[0].astype(video_latent.dtype), rf[1].astype(video_latent.dtype), rf[2])
-
+        # RoPE frequencies (per-head, using reference log-spaced grid)
         video_rope_freqs = None
         audio_rope_freqs = None
         if video_positions is not None:
-            video_rope_freqs = _cast_rope(
-                self._compute_rope_freqs(
-                    video_positions,
-                    self.config.video_num_heads,
-                    self.config.video_head_dim,
-                )
+            video_rope_freqs = self._compute_rope_freqs(
+                video_positions,
+                self.config.video_num_heads,
+                self.config.video_head_dim,
             )
         if audio_positions is not None:
-            audio_rope_freqs = _cast_rope(
-                self._compute_rope_freqs(
-                    audio_positions,
-                    self.config.audio_num_heads,
-                    self.config.audio_head_dim,
-                    max_pos_override=list(self.config.audio_positional_embedding_max_pos),
-                )
+            audio_rope_freqs = self._compute_rope_freqs(
+                audio_positions,
+                self.config.audio_num_heads,
+                self.config.audio_head_dim,
+                max_pos_override=list(self.config.audio_positional_embedding_max_pos),
             )
 
         # Cross-modal RoPE: 1D temporal positions, av_cross inner dim.
@@ -665,26 +653,22 @@ class LTXModel(nn.Module):
             self.config.audio_positional_embedding_max_pos[0],
         )
         if video_positions is not None:
-            video_cross_rope_freqs = _cast_rope(
-                self._compute_rope_freqs(
-                    video_positions[:, :, 0:1],  # temporal dimension only
-                    self.config.av_cross_num_heads,
-                    self.config.av_cross_head_dim,
-                    max_pos_override=[cross_pe_max_pos],
-                )
+            video_cross_rope_freqs = self._compute_rope_freqs(
+                video_positions[:, :, 0:1],  # temporal dimension only
+                self.config.av_cross_num_heads,
+                self.config.av_cross_head_dim,
+                max_pos_override=[cross_pe_max_pos],
             )
         if audio_positions is not None:
-            audio_cross_rope_freqs = _cast_rope(
-                self._compute_rope_freqs(
-                    audio_positions[:, :, 0:1],  # temporal dimension only
-                    self.config.av_cross_num_heads,
-                    self.config.av_cross_head_dim,
-                    max_pos_override=[cross_pe_max_pos],
-                )
+            audio_cross_rope_freqs = self._compute_rope_freqs(
+                audio_positions[:, :, 0:1],  # temporal dimension only
+                self.config.av_cross_num_heads,
+                self.config.av_cross_head_dim,
+                max_pos_override=[cross_pe_max_pos],
             )
 
         if block_provider is not None and not self.gradient_checkpointing:
-            # Materialize prelude outputs before block 0 so fp32 RoPE and
+            # Materialize prelude outputs before block 0 so RoPE angle and
             # timestep-embedding temporaries are freed before the block stack.
             prelude: list[mx.array] = [video_hidden, audio_hidden, av_ca_a2v_gate_emb, av_ca_v2a_gate_emb]
             for item in (
