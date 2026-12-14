@@ -430,16 +430,19 @@ class LTXModel(nn.Module):
         per_token_timesteps: mx.array,
         adaln_main: AdaLayerNormSingle,
         adaln_av_ca: AdaLayerNormSingle,
+        *,
+        compact_adaln: bool = False,
     ) -> tuple:
         """Compute main + AV cross-attn AdaLN for per-token timesteps.
 
         Conditioning masks (I2V, A2V, Extend, Retake, Keyframes) almost always
         produce at most 2 distinct timestep values across all tokens (e.g. 0.0
-        for pinned tokens and sigma for generated tokens). Evaluating the AdaLN
+        for pinned tokens and sigma for generated tokens). When ``compact_adaln``
+        is enabled (opt-in for large/long streamed clips), evaluating the AdaLN
         MLPs only on those unique values avoids materializing multi-gigabyte
         ``(B, N, 9*dim)`` and ``(B, N, 4*dim)`` duplicate tensors.
         """
-        if not self.gradient_checkpointing and per_token_timesteps.ndim == 2 and per_token_timesteps.shape[1] > 2:
+        if compact_adaln and not self.gradient_checkpointing and per_token_timesteps.ndim == 2 and per_token_timesteps.shape[1] > 2:
             def _run_gemm_matched(adaln_mod: AdaLayerNormSingle, emb_2d: mx.array) -> tuple[mx.array, mx.array]:
                 m = int(emb_2d.shape[0])
                 if m < 64:
@@ -534,6 +537,7 @@ class LTXModel(nn.Module):
         block_provider: callable | None = None,
         chunk_tokens: int = 0,
         sublayer_eval: bool = False,
+        compact_adaln: bool = False,
     ) -> tuple[mx.array, mx.array]:
         """Forward pass.
 
@@ -608,9 +612,13 @@ class LTXModel(nn.Module):
         # Note: prompt AdaLN always uses scalar timestep — text embeddings
         # don't correspond to individual latent tokens, so per-token
         # modulation would cause a shape mismatch in cross-attention.
+        use_compact_adaln = compact_adaln or chunk_tokens > 0
         if video_timesteps is not None:
             video_adaln_emb, video_embedded_ts, av_ca_video_emb = self._compute_adaln_for_timesteps(
-                video_timesteps, self.adaln_single, self.av_ca_video_scale_shift_adaln_single
+                video_timesteps,
+                self.adaln_single,
+                self.av_ca_video_scale_shift_adaln_single,
+                compact_adaln=use_compact_adaln,
             )
         else:
             video_adaln_emb, video_embedded_ts = self.adaln_single(t_emb)
@@ -628,7 +636,10 @@ class LTXModel(nn.Module):
         # Audio AdaLN: per-token or scalar
         if audio_timesteps is not None:
             audio_adaln_emb, audio_embedded_ts, av_ca_audio_emb = self._compute_adaln_for_timesteps(
-                audio_timesteps, self.audio_adaln_single, self.av_ca_audio_scale_shift_adaln_single
+                audio_timesteps,
+                self.audio_adaln_single,
+                self.av_ca_audio_scale_shift_adaln_single,
+                compact_adaln=use_compact_adaln,
             )
         else:
             audio_adaln_emb, audio_embedded_ts = self.audio_adaln_single(t_emb)

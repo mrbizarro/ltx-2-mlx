@@ -43,12 +43,11 @@ import mlx.nn as nn
 
 __all__ = ["BlockLoraSource", "BlockStreamer", "StreamingLTXModel"]
 
-# Default token chunk size for long/large streamed DiT forwards. When video
-# token count Nv exceeds this threshold, StreamingLTXModel runs each block
-# with sub-layer mx.eval boundaries, token-chunked FeedForward, and Q-chunked
-# fused Attention so short-lived activation memory stays bounded on 16-24 GB
-# Macs. Set LTX_DIT_CHUNK_TOKENS=0 to disable.
-_DEFAULT_DIT_CHUNK_TOKENS = 2048
+# Default token chunk size for long/large streamed DiT forwards. Off (0) by
+# default so existing <=1024x576 5s shapes keep the exact compiled unchunked
+# path; callers opt in per job via LTX_DIT_CHUNK_TOKENS (e.g. 2048) or
+# LTX_DIT_COMPACT_ADALN=1 for 1280x704 and >5s clips on 16-24 GB Macs.
+_DEFAULT_DIT_CHUNK_TOKENS = 0
 
 
 def _resolve_dit_chunk_tokens() -> int:
@@ -395,8 +394,12 @@ class StreamingLTXModel(nn.Module):
             use_chunked = chunk_tokens > 0 and nv > chunk_tokens
             if use_chunked:
                 kwargs["chunk_tokens"] = chunk_tokens
-            sublayer_env = (os.environ.get("LTX_DIT_SUBLAYER_EVAL") or "1").strip().lower()
-            use_sublayer_eval = use_chunked or (nv > 2048 and sublayer_env not in ("0", "false", "no", "off"))
+            compact_env = (os.environ.get("LTX_DIT_COMPACT_ADALN") or "").strip().lower()
+            use_compact = use_chunked or (nv > 2048 and compact_env in ("1", "true", "yes", "on"))
+            if use_compact:
+                kwargs["compact_adaln"] = True
+            sublayer_env = (os.environ.get("LTX_DIT_SUBLAYER_EVAL") or "").strip().lower()
+            use_sublayer_eval = use_compact or (nv > 2048 and sublayer_env in ("1", "true", "yes", "on"))
             if use_sublayer_eval:
                 kwargs["sublayer_eval"] = True
 

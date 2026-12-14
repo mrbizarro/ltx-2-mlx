@@ -708,16 +708,12 @@ class VideoDecoder(nn.Module):
         else:
             exact_chunk_frames = 32 if area <= 400 else 24
         exact_env = (os.environ.get("LTX_VAE_EXACT_STREAM") or "").strip().lower()
-        low_ram_env = (os.environ.get("LTX_LOW_RAM_STREAM") or "").strip().lower() in ("1", "true", "yes", "on")
         use_exact_stream = (
-            self._can_exact_stream_decode()
+            exact_env in ("1", "true", "yes", "on")
+            and self._can_exact_stream_decode()
             and int(latent.shape[2]) > 2
             and t_out_total > exact_chunk_frames
             and (tiling is None or tiling.spatial_config is None)
-            and (
-                exact_env in ("1", "true", "yes", "on")
-                or (exact_env not in ("0", "false", "no", "off") and (low_ram_env or tiling is not None))
-            )
         )
         if use_exact_stream:
             logger.info("vae-decode exact-stream: chunk_frames=%d total_frames=%d", exact_chunk_frames, t_out_total)
