@@ -704,9 +704,9 @@ class VideoDecoder(nn.Module):
             try:
                 exact_chunk_frames = max(8, int(raw_chunk))
             except ValueError:
-                exact_chunk_frames = 32 if area <= 400 else (24 if area <= 700 else 16)
+                exact_chunk_frames = 32 if area <= 400 else 24
         else:
-            exact_chunk_frames = 32 if area <= 400 else (24 if area <= 700 else 16)
+            exact_chunk_frames = 32 if area <= 400 else 24
         exact_env = (os.environ.get("LTX_VAE_EXACT_STREAM") or "").strip().lower()
         low_ram_env = (os.environ.get("LTX_LOW_RAM_STREAM") or "").strip().lower() in ("1", "true", "yes", "on")
         use_exact_stream = (

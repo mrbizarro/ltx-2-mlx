@@ -440,22 +440,35 @@ class LTXModel(nn.Module):
         ``(B, N, 9*dim)`` and ``(B, N, 4*dim)`` duplicate tensors.
         """
         if not self.gradient_checkpointing and per_token_timesteps.ndim == 2 and per_token_timesteps.shape[1] > 2:
+            def _run_gemm_matched(adaln_mod: AdaLayerNormSingle, emb_2d: mx.array) -> tuple[mx.array, mx.array]:
+                m = int(emb_2d.shape[0])
+                if m < 64:
+                    reps = (64 + m - 1) // m
+                    padded = mx.tile(emb_2d, (reps, 1))[:64]
+                    p, e = adaln_mod(padded)
+                    return p[:m], e[:m]
+                return adaln_mod(emb_2d)
+
             t0 = per_token_timesteps[:, 0]
             if bool(mx.all(per_token_timesteps == t0[:, None]).item()):
                 t_emb_s = self._embed_timestep_scalar(t0)
-                p_main, emb_ts = adaln_main(t_emb_s)
-                p_av, _ = adaln_av_ca(t_emb_s)
+                p_main, emb_ts = _run_gemm_matched(adaln_main, t_emb_s)
+                p_av, _ = _run_gemm_matched(adaln_av_ca, t_emb_s)
                 return p_main, emb_ts, p_av
 
             t_min = mx.min(per_token_timesteps)
             t_max = mx.max(per_token_timesteps)
             if bool(mx.all((per_token_timesteps == t_min) | (per_token_timesteps == t_max)).item()):
                 u_ts = mx.stack([t_min, t_max])[None, :]  # (1, 2)
-                u_emb = self._embed_timestep_per_token(u_ts)
-                p_main, emb_ts = self._adaln_per_token(adaln_main, u_emb)
-                p_av, _ = self._adaln_per_token(adaln_av_ca, u_emb)
+                u_emb = self._embed_timestep_per_token(u_ts).reshape(2, -1)
+                p_main, emb_ts = _run_gemm_matched(adaln_main, u_emb)
+                p_av, _ = _run_gemm_matched(adaln_av_ca, u_emb)
                 mask = (per_token_timesteps == t_max)[:, :, None]  # (B, N, 1) bool
-                return (p_main, mask), (emb_ts, mask), (p_av, mask)
+                return (
+                    (p_main.reshape(1, 2, -1), mask),
+                    (emb_ts.reshape(1, 2, -1), mask),
+                    (p_av.reshape(1, 2, -1), mask),
+                )
 
         t_emb = self._embed_timestep_per_token(per_token_timesteps)
         p_main, emb_ts = self._adaln_per_token(adaln_main, t_emb)
@@ -520,6 +533,7 @@ class LTXModel(nn.Module):
         block_stack_override: callable | None = None,
         block_provider: callable | None = None,
         chunk_tokens: int = 0,
+        sublayer_eval: bool = False,
     ) -> tuple[mx.array, mx.array]:
         """Forward pass.
 
@@ -766,6 +780,8 @@ class LTXModel(nn.Module):
                 )
                 if chunk_tokens > 0:
                     block_kwargs["chunk_tokens"] = chunk_tokens
+                if sublayer_eval:
+                    block_kwargs["sublayer_eval"] = True
                 video_hidden, audio_hidden = block(**block_kwargs)
                 if block_provider is not None:
                     # Streaming: force MLX graph materialization between

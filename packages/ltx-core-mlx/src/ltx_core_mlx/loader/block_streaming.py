@@ -395,15 +395,19 @@ class StreamingLTXModel(nn.Module):
             use_chunked = chunk_tokens > 0 and nv > chunk_tokens
             if use_chunked:
                 kwargs["chunk_tokens"] = chunk_tokens
+            sublayer_env = (os.environ.get("LTX_DIT_SUBLAYER_EVAL") or "1").strip().lower()
+            use_sublayer_eval = use_chunked or (nv > 2048 and sublayer_env not in ("0", "false", "no", "off"))
+            if use_sublayer_eval:
+                kwargs["sublayer_eval"] = True
 
             # mx.compile can only trace functions that take pytrees of
             # arrays / constants. ``perturbations`` (a custom dataclass)
-            # breaks tracing, and chunked sub-layer execution inserts
-            # mx.eval barriers inside each block (which cannot run inside
-            # a compiled whole-block graph). Fall back to the eager shared
+            # breaks tracing, and sub-layer execution inserts mx.eval
+            # barriers inside each block (which cannot run inside a
+            # compiled whole-block graph). Fall back to the eager shared
             # block in both cases (elementwise AdaLN/RoPE kernels remain
             # individually @mx.compile'd).
-            use_compiled = kwargs.get("perturbations") is None and not use_chunked
+            use_compiled = kwargs.get("perturbations") is None and not use_sublayer_eval
 
             def provider(idx: int) -> nn.Module:
                 streamer.bind(

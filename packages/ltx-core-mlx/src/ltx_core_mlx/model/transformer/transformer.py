@@ -309,6 +309,7 @@ class BasicAVTransformerBlock(nn.Module):
         perturbations: BatchedPerturbationConfig | None = None,
         block_idx: int = 0,
         chunk_tokens: int = 0,
+        sublayer_eval: bool = False,
     ) -> tuple[mx.array, mx.array]:
         """Forward pass for joint audio+video block.
 
@@ -344,6 +345,7 @@ class BasicAVTransformerBlock(nn.Module):
         # 9 params: [0-2]=self-attn, [3-5]=ff, [6-8]=text-xattn (reference ordering)
         vdim = video_hidden.shape[-1]
         adim = audio_hidden.shape[-1]
+        do_sublayer_eval = sublayer_eval or chunk_tokens > 0
 
         (v_shift_sa, v_scale_sa, v_gate_sa, v_shift_ff, v_scale_ff, v_gate_ff, v_shift_ca, v_scale_ca, v_gate_ca) = (
             self._unpack_adaln(video_adaln_params, self.scale_shift_table, 9, vdim)
@@ -388,7 +390,7 @@ class BasicAVTransformerBlock(nn.Module):
             q_chunk_tokens=chunk_tokens,
         )
         video_hidden = _apply_gate_add(video_hidden, video_sa_out, v_gate_sa)
-        if chunk_tokens > 0:
+        if do_sublayer_eval:
             del video_normed, video_sa_out
             _mx_eval(video_hidden)
 
@@ -421,7 +423,7 @@ class BasicAVTransformerBlock(nn.Module):
                 q_chunk_tokens=chunk_tokens,
             )
             video_hidden = _apply_gate_add(video_hidden, video_ca_out, v_gate_ca)
-            if chunk_tokens > 0:
+            if do_sublayer_eval:
                 del video_normed, video_ca_out
                 _mx_eval(video_hidden)
 
@@ -442,7 +444,7 @@ class BasicAVTransformerBlock(nn.Module):
         # Reference: norm both modalities ONCE, shared by both A2V and V2A
         video_norm3 = self._rms_norm(video_hidden)
         audio_norm3 = self._rms_norm(audio_hidden)
-        if chunk_tokens > 0:
+        if do_sublayer_eval:
             _mx_eval(video_norm3, audio_norm3)
 
         # A2V: Q from video, KV from audio
@@ -464,7 +466,7 @@ class BasicAVTransformerBlock(nn.Module):
             a2v_mask = perturbations.mask_like(PerturbationType.SKIP_A2V_CROSS_ATTN, block_idx, video_hidden)
             a2v_out = a2v_out * a2v_mask
         video_hidden = video_hidden + a2v_out
-        if chunk_tokens > 0:
+        if do_sublayer_eval:
             del video_q_a2v, audio_kv_a2v, a2v_out
             _mx_eval(video_hidden)
 
@@ -484,7 +486,7 @@ class BasicAVTransformerBlock(nn.Module):
             v2a_mask = perturbations.mask_like(PerturbationType.SKIP_V2A_CROSS_ATTN, block_idx, audio_hidden)
             v2a_out = v2a_out * v2a_mask
         audio_hidden = audio_hidden + v2a_out
-        if chunk_tokens > 0:
+        if do_sublayer_eval:
             del video_norm3, audio_norm3, audio_q_v2a, video_kv_v2a, v2a_out
             _mx_eval(audio_hidden)
 
@@ -492,7 +494,7 @@ class BasicAVTransformerBlock(nn.Module):
         video_normed = _apply_mod(self._rms_norm(video_hidden), v_shift_ff, v_scale_ff)
         video_ff_out = self.ff(video_normed, chunk_tokens=chunk_tokens)
         video_hidden = _apply_gate_add(video_hidden, video_ff_out, v_gate_ff)
-        if chunk_tokens > 0:
+        if do_sublayer_eval:
             del video_normed, video_ff_out
             _mx_eval(video_hidden)
 
