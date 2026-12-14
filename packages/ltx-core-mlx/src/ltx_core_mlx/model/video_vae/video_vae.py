@@ -363,42 +363,81 @@ class VideoDecoder(nn.Module):
                     arr = mx.pad(arr, [(0, 0), (0, 0), (sp_h, sp_h), (sp_w, sp_w), (0, 0)])
             return arr
 
-        def _conv_win(c: Conv3dBlock, arr: mx.array, lo: int, hi: int, t_full: int) -> tuple[mx.array, int, int]:
-            parts: list[mx.array] = []
-            if lo == 0:
-                parts.append(arr[:, :1, :, :, :])
-                new_lo = 0
-            else:
-                new_lo = lo + 1
-            parts.append(arr)
-            if hi == t_full:
-                parts.append(arr[:, -1:, :, :, :])
-                new_hi = t_full
-            else:
-                new_hi = hi - 1
-            if len(parts) > 1:
-                arr = mx.concatenate(parts, axis=1)
-            arr = _spatial_pad(c, arr)
-            return c.conv(arr), new_lo, new_hi
+        def _conv_win(
+            c: Conv3dBlock,
+            arr: mx.array,
+            lo: int,
+            hi: int,
+            t_full: int,
+            *,
+            sub_t: int = 8,
+            pre_act: bool = False,
+            residual: mx.array | None = None,
+            res_lo: int = 0,
+            post_fn=None,
+        ) -> tuple[mx.array, int, int]:
+            new_lo = 0 if lo == 0 else lo + 1
+            new_hi = t_full if hi == t_full else hi - 1
+            outs: list[mx.array] = []
+            for s_out in range(new_lo, new_hi, sub_t):
+                e_out = min(new_hi, s_out + sub_t)
+                in_lo = max(s_out - 1, 0) - lo
+                in_hi = min(e_out + 1, t_full) - lo
+                parts: list[mx.array] = []
+                if s_out == 0:
+                    parts.append(arr[:, :1, :, :, :])
+                parts.append(arr[:, in_lo:in_hi, :, :, :])
+                if e_out == t_full:
+                    parts.append(arr[:, -1:, :, :, :])
+                win = mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+                if pre_act:
+                    win = nn.silu(pixel_norm(win))
+                y = c.conv(_spatial_pad(c, win))
+                if residual is not None:
+                    y = y + residual[:, s_out - res_lo : e_out - res_lo, :, :, :]
+                if post_fn is not None:
+                    y = post_fn(y)
+                mx.eval(y)
+                outs.append(y)
+            out = mx.concatenate(outs, axis=1) if len(outs) > 1 else outs[0]
+            return out, new_lo, new_hi
 
         def _res_stage_win(stage: ResBlockStage, arr: mx.array, lo: int, hi: int, t_full: int) -> tuple[mx.array, int, int]:
             for rb in stage.res_blocks:
-                h1, lo1, hi1 = _conv_win(rb.conv1, nn.silu(pixel_norm(arr)), lo, hi, t_full)
-                h2, lo2, hi2 = _conv_win(rb.conv2, nn.silu(pixel_norm(h1)), lo1, hi1, t_full)
-                arr = h2 + arr[:, lo2 - lo : hi2 - lo, :, :, :]
-                lo, hi = lo2, hi2
+                h1, lo1, hi1 = _conv_win(rb.conv1, arr, lo, hi, t_full, sub_t=8, pre_act=True)
+                arr, lo, hi = _conv_win(rb.conv2, h1, lo1, hi1, t_full, sub_t=8, pre_act=True, residual=arr, res_lo=lo)
+                del h1
                 mx.eval(arr)
             return arr, lo, hi
 
         def _upsample_t2_win(
             up_block: DepthToSpaceUpsample, sf: int, arr: mx.array, lo: int, hi: int, t_in: int
         ) -> tuple[mx.array, int, int]:
-            y, lo1, hi1 = _conv_win(up_block.conv, arr, lo, hi, t_in)
-            y = pixel_shuffle_3d(y, spatial_factor=sf, temporal_factor=2)
-            if lo1 == 0:
-                y = y[:, 1:, :, :, :]
-                return y, 0, 2 * hi1 - 1
-            return y, 2 * lo1 - 1, 2 * hi1 - 1
+            new_lo = 0 if lo == 0 else lo + 1
+            new_hi = t_in if hi == t_in else hi - 1
+            outs: list[mx.array] = []
+            sub_t = 4
+            for s_out in range(new_lo, new_hi, sub_t):
+                e_out = min(new_hi, s_out + sub_t)
+                in_lo = max(s_out - 1, 0) - lo
+                in_hi = min(e_out + 1, t_in) - lo
+                parts: list[mx.array] = []
+                if s_out == 0:
+                    parts.append(arr[:, :1, :, :, :])
+                parts.append(arr[:, in_lo:in_hi, :, :, :])
+                if e_out == t_in:
+                    parts.append(arr[:, -1:, :, :, :])
+                win = mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+                y = up_block.conv.conv(_spatial_pad(up_block.conv, win))
+                y = pixel_shuffle_3d(y, spatial_factor=sf, temporal_factor=2)
+                if s_out == 0:
+                    y = y[:, 1:, :, :, :]
+                mx.eval(y)
+                outs.append(y)
+            out = mx.concatenate(outs, axis=1) if len(outs) > 1 else outs[0]
+            if new_lo == 0:
+                return out, 0, 2 * new_hi - 1
+            return out, 2 * new_lo - 1, 2 * new_hi - 1
 
         r_u4 = 2 * len(self.up_blocks[4].res_blocks)
         r_u6 = 2 * len(self.up_blocks[6].res_blocks)
@@ -430,12 +469,19 @@ class VideoDecoder(nn.Module):
             mx.eval(h)
 
             h, lo, hi = _res_stage_win(self.up_blocks[6], h, lo, hi, T_out)
-            h, lo, hi = _conv_win(self.up_blocks[7].conv, h, lo, hi, T_out)
-            h = pixel_shuffle_3d(h, spatial_factor=2, temporal_factor=1)
+            h, lo, hi = _conv_win(
+                self.up_blocks[7].conv,
+                h,
+                lo,
+                hi,
+                T_out,
+                sub_t=8,
+                post_fn=lambda y: pixel_shuffle_3d(y, spatial_factor=2, temporal_factor=1),
+            )
             mx.eval(h)
 
             h, lo, hi = _res_stage_win(self.up_blocks[8], h, lo, hi, T_out)
-            h, lo, hi = _conv_win(self.conv_out, nn.silu(pixel_norm(h)), lo, hi, T_out)
+            h, lo, hi = _conv_win(self.conv_out, h, lo, hi, T_out, sub_t=8, pre_act=True)
             h = h[:, s - lo : e - lo, :, :, :]
             h = unpatchify_spatial(h, patch_size=4)
             chunk = h.transpose(0, 4, 1, 2, 3).astype(output_dtype)
@@ -658,9 +704,9 @@ class VideoDecoder(nn.Module):
             try:
                 exact_chunk_frames = max(8, int(raw_chunk))
             except ValueError:
-                exact_chunk_frames = 48 if area <= 400 else (32 if area <= 700 else 24)
+                exact_chunk_frames = 32 if area <= 400 else (24 if area <= 700 else 16)
         else:
-            exact_chunk_frames = 48 if area <= 400 else (32 if area <= 700 else 24)
+            exact_chunk_frames = 32 if area <= 400 else (24 if area <= 700 else 16)
         exact_env = (os.environ.get("LTX_VAE_EXACT_STREAM") or "").strip().lower()
         low_ram_env = (os.environ.get("LTX_LOW_RAM_STREAM") or "").strip().lower() in ("1", "true", "yes", "on")
         use_exact_stream = (
